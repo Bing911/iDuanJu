@@ -535,7 +535,6 @@ struct GlassTabBar: View {
     var onReselect: (Int) -> Void = { _ in }
     @Namespace private var ns
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.appVisualTheme) private var visualTheme
     @State private var capsuleStretching = false
     @State private var stretchToken = 0
 
@@ -551,30 +550,29 @@ struct GlassTabBar: View {
                         height: 50,
                         ns: ns,
                         stretching: capsuleStretching,
-                        vertical: false
+                        vertical: false,
+                        dockGlass: true
                     ) { pick(item.id) }
                         .accessibilityIdentifier("tab.\(item.id)")
                 }
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
-            .ymDockSurface(Capsule(style: .continuous))
+            .liquidGlass(Capsule(style: .continuous), tone: .regular, interactive: false)
             .animation(DS.geometryMotion(DS.continuityCapsule, reduce: reduceMotion), value: selection)
 
             if let searchTag {
-                NavSearchButton(on: selection == searchTag, size: 60) { pick(searchTag) }
+                NavSearchButton(on: selection == searchTag, size: 60, nativeGlass: true) { pick(searchTag) }
             }
         }
     }
 
+    /// Native iOS 26 Liquid Glass dock, enabled regardless of the chosen visual theme: the menu capsule (left)
+    /// and the search button (right) are separate glass pieces inside one `LiquidGlassGroup`, so the system
+    /// samples the backdrop once and lays them out as two distinct, side-by-side glass controls. The selected
+    /// tab's pill morphs between destinations via `matchedGeometryEffect` (see `NavBarItem`).
     var body: some View {
-        Group {
-            if visualTheme == .liquidGlass {
-                LiquidGlassGroup(spacing: 10) { barContent }
-            } else {
-                barContent
-            }
-        }
+        LiquidGlassGroup(spacing: 10) { barContent }
         .frame(maxWidth: 440)
         .padding(.horizontal, 16)
         .padding(.bottom, -6)
@@ -613,6 +611,8 @@ private struct NavBarItem: View {
     let ns: Namespace.ID
     var stretching: Bool = false
     var vertical: Bool = false
+    /// True when rendered inside the native-glass dock; the iPad rail keeps its themed pill.
+    var dockGlass: Bool = false
     let action: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -637,11 +637,7 @@ private struct NavBarItem: View {
                     let stretchX: CGFloat = (stretching && !reduceMotion) ? (vertical ? 0.85 : 1.15) : 1.0
                     let stretchY: CGFloat = (stretching && !reduceMotion) ? (vertical ? 1.15 : 0.85) : 1.0
                     let pill = Capsule(style: .continuous)
-                        .fill(
-                            visualTheme == .liquidGlass
-                                ? (scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08))
-                                : (scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.07))
-                        )
+                        .fill(pillFill)
                     if reduceMotion {
                         pill.transaction { $0.animation = nil }
                     } else {
@@ -657,24 +653,57 @@ private struct NavBarItem: View {
         .accessibilityLabel(title)
         .accessibilityAddTraits(on ? .isSelected : [])
     }
+
+    /// Selected pill colour: accent-tinted on the native-glass dock, original themed tint on the iPad rail.
+    private var pillFill: some ShapeStyle {
+        if dockGlass {
+            return AnyShapeStyle(YMTheme.accent(scheme).opacity(scheme == .dark ? 0.34 : 0.22))
+        }
+        if visualTheme == .liquidGlass {
+            return AnyShapeStyle(scheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08))
+        }
+        return AnyShapeStyle(scheme == .dark ? Color.white.opacity(0.11) : Color.black.opacity(0.07))
+    }
 }
 
 private struct NavSearchButton: View {
     let on: Bool
     let size: CGFloat
     var accessibilityID: String = "tab.search"
+    /// When true the button always renders as an iOS 26 native Liquid Glass circle, even in the Doodle theme.
+    var nativeGlass: Bool = false
     let action: () -> Void
     var body: some View {
         Button(action: action) {
             YMTabIcon(glyph: .search, size: 20, active: on)
                 .frame(width: size, height: size)
-                .ymDockSurface(Circle())
+                .modifier(SearchCircleGround(nativeGlass: nativeGlass, selected: on))
                 .contentShape(Circle())
         }
         .buttonStyle(PressScale(scale: 0.94))
         .accessibilityLabel("搜索")
         .accessibilityIdentifier(accessibilityID)
         .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// Ground for the dock search circle: forced native Liquid Glass in the new dock, themed surface elsewhere.
+private struct SearchCircleGround: ViewModifier {
+    let nativeGlass: Bool
+    let selected: Bool
+    @Environment(\.appVisualTheme) private var visualTheme
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        if nativeGlass || visualTheme == .liquidGlass {
+            content.liquidGlass(
+                Circle(),
+                tone: selected ? .tinted(YMTheme.accent(scheme).opacity(0.32)) : .regular,
+                interactive: true
+            )
+        } else {
+            content.ymDockSurface(Circle())
+        }
     }
 }
 
