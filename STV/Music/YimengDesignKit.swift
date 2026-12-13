@@ -255,11 +255,13 @@ struct YMTabIcon: View {
     let glyph: YMTabGlyph
     var size: CGFloat = 21
     var active: Bool = false
+    /// Overrides the active glyph colour (e.g. the red selection in the floating Liquid Glass dock).
+    var activeTint: Color? = nil
     @Environment(\.colorScheme) private var scheme
     @State private var drawn: CGFloat = 1
 
     var body: some View {
-        let ink = active ? YMTheme.accent(scheme) : YMTheme.fg(scheme).opacity(0.68)
+        let ink = active ? (activeTint ?? YMTheme.accent(scheme)) : YMTheme.fg(scheme).opacity(0.68)
         let path = glyph.path(in: size)
         let lw: CGFloat = active ? 1.85 : 1.55
         ZStack {

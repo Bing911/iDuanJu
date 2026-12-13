@@ -529,17 +529,20 @@ private struct NavRootLifecycleObserver: UIViewControllerRepresentable {
 
 struct GlassTabBar: View {
     static let clearance: CGFloat = 72
+    /// Red / pink selection used by the floating dock (the app-wide accent is green).
+    static let dockSelection = Color(red: 0.95, green: 0.19, blue: 0.34)
     @Binding var selection: Int
     let items: [RootTabView.TabItem]
     var searchTag: Int? = nil
     var onReselect: (Int) -> Void = { _ in }
     @Namespace private var ns
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var capsuleStretching = false
-    @State private var stretchToken = 0
 
+    /// The floating dock is one `GlassEffectContainer`: four menu items share ONE continuous glass capsule and the
+    /// selected item owns a glassEffectID-morphing blob (the iOS 26 "liquid ball" sweep). The right-hand search is a
+    /// separate tinted green glass circle. Glass never stacks on glass — every surface here lives in this group.
     private var barContent: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 14) {
             HStack(spacing: 2) {
                 ForEach(items) { item in
                     NavBarItem(
@@ -549,9 +552,8 @@ struct GlassTabBar: View {
                         on: item.id == selection,
                         height: 50,
                         ns: ns,
-                        stretching: capsuleStretching,
-                        vertical: false,
-                        dockGlass: true
+                        dockGlass: true,
+                        activeTint: Self.dockSelection
                     ) { pick(item.id) }
                         .accessibilityIdentifier("tab.\(item.id)")
                 }
@@ -559,7 +561,6 @@ struct GlassTabBar: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
             .liquidGlass(Capsule(style: .continuous), tone: .regular, interactive: false)
-            .animation(DS.geometryMotion(DS.continuityCapsule, reduce: reduceMotion), value: selection)
 
             if let searchTag {
                 NavSearchButton(on: selection == searchTag, size: 60, nativeGlass: true) { pick(searchTag) }
@@ -567,13 +568,10 @@ struct GlassTabBar: View {
         }
     }
 
-    /// Native iOS 26 Liquid Glass dock, enabled regardless of the chosen visual theme: the menu capsule (left)
-    /// and the search button (right) are separate glass pieces inside one `LiquidGlassGroup`, so the system
-    /// samples the backdrop once and lays them out as two distinct, side-by-side glass controls. The selected
-    /// tab's pill morphs between destinations via `matchedGeometryEffect` (see `NavBarItem`).
     var body: some View {
-        LiquidGlassGroup(spacing: 10) { barContent }
-        .frame(maxWidth: 440)
+        LiquidGlassGroup(spacing: 12) { barContent }
+        .animation(DS.motion(DS.continuityCapsule, reduce: reduceMotion), value: selection)
+        .frame(maxWidth: 460)
         .padding(.horizontal, 16)
         .padding(.bottom, -6)
     }
@@ -585,18 +583,6 @@ struct GlassTabBar: View {
             withAnimation(DS.motion(DS.continuityCapsule, reduce: reduceMotion)) {
                 selection = i
             }
-            triggerCapsuleStretch()
-        }
-    }
-
-    private func triggerCapsuleStretch() {
-        guard !reduceMotion else { return }
-        stretchToken &+= 1
-        let token = stretchToken
-        withAnimation(.easeOut(duration: 0.14)) { capsuleStretching = true }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
-            guard stretchToken == token else { return }
-            withAnimation(DS.continuityCapsule) { capsuleStretching = false }
         }
     }
 }
@@ -613,41 +599,62 @@ private struct NavBarItem: View {
     var vertical: Bool = false
     /// True when rendered inside the native-glass dock; the iPad rail keeps its themed pill.
     var dockGlass: Bool = false
+    /// Overrides the active glyph/text colour in the dock (red selection) without changing the app accent.
+    var activeTint: Color? = nil
     let action: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.appVisualTheme) private var visualTheme
 
+    /// Hand-drawn glyph + label, shared by the dock and the iPad rail.
+    @ViewBuilder
+    private var glyphAndLabel: some View {
+        if let glyph = YMTabGlyph(rawValue: id) {
+            YMTabIcon(glyph: glyph, size: 21, active: on, activeTint: dockGlass ? activeTint : nil)
+        } else {
+            Image(systemName: symbol)
+                .font(.system(size: 17, weight: on ? .semibold : .regular))
+                .frame(height: 21)
+        }
+        Text(title).font(.system(size: 10, weight: on ? .bold : .medium))
+    }
+
+    @ViewBuilder
+    private var label: some View {
+        let content = VStack(spacing: 3) { glyphAndLabel }
+            .foregroundStyle(on ? (activeTint ?? YMTheme.accent(scheme)) : YMTheme.fg(scheme).opacity(0.72))
+
+        if dockGlass && on && !reduceMotion {
+            // Native iOS 26 glass blob with a shared effect ID: the system morphs it between tabs (liquid
+            // sweep with chromatic edges) instead of stretching a painted pill. Glass attaches to the
+            // label itself — never `Color.clear.glassEffect(...)` inside `.background` (breaks lensing).
+            content
+                .liquidGlass(Capsule(style: .continuous), tone: .regular, interactive: false)
+                .liquidGlassID("dock-selection", in: ns)
+        } else {
+            content
+        }
+    }
+
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 3) {
-                if let glyph = YMTabGlyph(rawValue: id) {
-                    YMTabIcon(glyph: glyph, size: 21, active: on)
-                } else {
-                    Image(systemName: symbol)
-                        .font(.system(size: 17, weight: on ? .semibold : .regular))
-                        .frame(height: 21)
-                }
-                Text(title).font(.system(size: 10, weight: on ? .bold : .medium))
-            }
-            .foregroundStyle(on ? YMTheme.accent(scheme) : YMTheme.fg(scheme).opacity(0.72))
-            .frame(maxWidth: .infinity).frame(height: height)
-            .background {
-                if on {
-                    let stretchX: CGFloat = (stretching && !reduceMotion) ? (vertical ? 0.85 : 1.15) : 1.0
-                    let stretchY: CGFloat = (stretching && !reduceMotion) ? (vertical ? 1.15 : 0.85) : 1.0
-                    let pill = Capsule(style: .continuous)
-                        .fill(pillFill)
-                    if reduceMotion {
-                        pill.transaction { $0.animation = nil }
-                    } else {
-                        pill
-                            .scaleEffect(x: stretchX, y: stretchY)
-                            .matchedGeometryEffect(id: "pill", in: ns)
+            label
+                .frame(maxWidth: .infinity).frame(height: height)
+                .background {
+                    if on && !dockGlass {
+                        let stretchX: CGFloat = (stretching && !reduceMotion) ? (vertical ? 0.85 : 1.15) : 1.0
+                        let stretchY: CGFloat = (stretching && !reduceMotion) ? (vertical ? 1.15 : 0.85) : 1.0
+                        let pill = Capsule(style: .continuous).fill(pillFill)
+                        if reduceMotion {
+                            pill.transaction { $0.animation = nil }
+                        } else {
+                            pill
+                                .scaleEffect(x: stretchX, y: stretchY)
+                                .matchedGeometryEffect(id: "pill", in: ns)
+                        }
                     }
                 }
-            }
-            .contentShape(Capsule())
+                .contentShape(Capsule())
         }
         .buttonStyle(PressScale(scale: 0.94))
         .accessibilityLabel(title)
@@ -695,7 +702,14 @@ private struct SearchCircleGround: ViewModifier {
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        if nativeGlass || visualTheme == .liquidGlass {
+        if nativeGlass {
+            // The dock's search is always a green-tinted native glass circle (green = search, red = selection).
+            content.liquidGlass(
+                Circle(),
+                tone: .tinted(YMTheme.accent(scheme).opacity(scheme == .dark ? 0.42 : 0.34)),
+                interactive: true
+            )
+        } else if visualTheme == .liquidGlass {
             content.liquidGlass(
                 Circle(),
                 tone: selected ? .tinted(YMTheme.accent(scheme).opacity(0.32)) : .regular,
