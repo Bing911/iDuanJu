@@ -22,7 +22,7 @@ extension EnvironmentValues {
     }
 }
 
-/// 四个根页面 + 窄屏底部悬浮玻璃胶囊 / 平板宽屏左侧悬浮玻璃导航轨（系统 TabBar 隐藏）。
+/// 窄屏使用系统标签栏，低版本保留兼容栏，宽屏使用左侧导航轨。
 /// 导航栏只在根页面显示；进入详情 / 播放器等二级页面时隐藏。
 struct RootTabView: View {
     struct TabItem: Identifiable, Equatable {
@@ -38,6 +38,7 @@ struct RootTabView: View {
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var theme = AppThemeStore.shared
     @State private var tab: Int
+    @State private var lastChannel: Int
     @State private var previousTab: Int
     @State private var outgoingTab: Int = -1
     @State private var tabDirection: CGFloat = 0
@@ -85,6 +86,7 @@ struct RootTabView: View {
             initial = 0
         }
         _tab = State(initialValue: initial)
+        _lastChannel = State(initialValue: initial)
         _previousTab = State(initialValue: initial)
         _mountedTabs = State(initialValue: [initial])
     }
@@ -103,23 +105,12 @@ struct RootTabView: View {
             let rootDim: Double = playerExpanded ? (0.30 * Double(1 - clampedDrag)) : 0
             ZStack {
                 ZStack(alignment: .leading) {
-                    // Deterministic lazy-mounted tab container: avoids UIKit TabView(.toolbar(.hidden)) selection
-                    // desyncs on iOS 18/26 while keeping each visited tab's NavigationStack and scroll state alive.
-                    ZStack {
-                        let railInset: CGFloat = metrics.useRail ? metrics.railWidth : 0
-                        tabSlot(0, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { HomeView() }
-                        if gate.showTVBoxTab {
-                            tabSlot(Self.tvboxTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { TVBoxHubView() }
+                    Group {
+                        if #available(iOS 26.0, *), !metrics.useRail {
+                            nativeDock(items: navItems)
+                        } else {
+                            legacyTabs(metrics: metrics)
                         }
-                        tabSlot(2, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { CategoryView() }
-                        if gate.showMusicTab {
-                            tabSlot(Self.musicTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { MusicHomeView(isRootTab: true) }
-                        }
-                        if gate.showNovelTab {
-                            tabSlot(Self.novelTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { NovelHomeView(embedded: false) }
-                        }
-                        tabSlot(Self.profileTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { ProfileView() }
-                        tabSlot(Self.searchTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { SearchView() }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(rootBg.ignoresSafeArea())
@@ -133,8 +124,8 @@ struct RootTabView: View {
                         ZStack(alignment: .bottom) {
                             // Keep GlassTabBar stably mounted on compact widths instead of tearing down /
                             // re-inserting LiquidGlassGroup mid-swipe-back, which can leave the bar invisible on iOS 18/26.
-                            if !metrics.useRail {
-                                GlassTabBar(selection: $tab, items: navItems) { i in
+                            if !metrics.useRail && !usesNativeDock {
+                                GlassTabBar(selection: $tab, items: navItems, searchTag: Self.searchTabId) { i in
                                     handleTabReselect(i)
                                 }
                                 .opacity(showBottomBar ? 1 : 0)
@@ -143,14 +134,14 @@ struct RootTabView: View {
                                 .accessibilityHidden(!showBottomBar)
                                 .animation(DS.motion(DS.select, reduce: reduceMotion), value: showBottomBar)
                             }
-                            if !metrics.useRail && novelAudio.shouldShowGlobalMiniBar && !playerExpanded {
+                            if !metrics.useRail && !usesNativeDock && novelAudio.shouldShowGlobalMiniBar && !playerExpanded {
                                 NovelAudioMiniPlayerBar()
                                     .frame(maxWidth: 440)
                                     .padding(.horizontal, 16)
                                     .padding(.bottom, showBottomBar ? 64 : 10)
                                     .transition(DS.transition(.move(edge: .bottom).combined(with: .opacity), reduce: reduceMotion))
                                     .animation(DS.motion(DS.select, reduce: reduceMotion), value: showBottomBar)
-                            } else if !metrics.useRail && musicPlayer.shouldShowGlobalMiniBar && !playerExpanded {
+                            } else if !metrics.useRail && !usesNativeDock && musicPlayer.shouldShowGlobalMiniBar && !playerExpanded {
                                 MusicMiniPlayerBar(playerNS: musicPlayerNS)
                                     .frame(maxWidth: 440)
                                     .padding(.horizontal, 16)
@@ -184,6 +175,7 @@ struct RootTabView: View {
                         let newIdx = navItems.firstIndex(where: { $0.id == next }) ?? next
                         tabDirection = newIdx >= oldIdx ? 1 : -1
                         outgoingTab = previousTab
+                        if Self.channelIDs.contains(next) { lastChannel = next }
                         previousTab = next
                         mountedTabs.insert(next)
                     }
@@ -243,6 +235,9 @@ struct RootTabView: View {
             .animation(DS.motion(DS.continuityExpand, reduce: reduceMotion), value: playerExpanded)
         }
         .onAppear {
+            if Self.channelIDs.contains(tab) && !Self.visibleItems(
+                showTVBox: gate.showTVBoxTab, showMusic: gate.showMusicTab, showNovel: gate.showNovelTab
+            ).contains(where: { $0.id == tab }) { tab = 0 }
             Router.handler = { r in paths[tab].append(r) }
             #if DEBUG
             if ProcessInfo.processInfo.environment["STV_TD_OPEN"] == "1" { Router.push(.tdlib) }
@@ -273,6 +268,116 @@ struct RootTabView: View {
                     )
                 }
             }
+        }
+    }
+
+    private var usesNativeDock: Bool {
+        if #available(iOS 26.0, *) { return true }
+        return false
+    }
+
+    private static let channelIDs: Set<Int> = [tvboxTabId, musicTabId, novelTabId]
+    // Stable TabView identity even when switching between channel pages.
+    private static let channelSlot = -1
+
+    @available(iOS 26.0, *)
+    private func nativeDock(items: [TabItem]) -> some View {
+        let channels = items.filter { Self.channelIDs.contains($0.id) }
+        let selected = channels.first { $0.id == tab }
+            ?? channels.first { $0.id == lastChannel }
+            ?? channels.last
+        let selection = Binding<Int>(
+            get: {
+                if Self.channelIDs.contains(tab) { return selected == nil ? 0 : Self.channelSlot }
+                return tab
+            },
+            set: { value in
+                let next = value == Self.channelSlot ? (selected?.id ?? 0) : value
+                if next == tab { handleTabReselect(next) } else { tab = next }
+            }
+        )
+        return TabView(selection: selection) {
+            Tab("首页", systemImage: "house.fill", value: 0) { nativePage(0) { HomeView() } }
+            Tab("找剧", systemImage: "square.grid.2x2.fill", value: 2) { nativePage(2) { CategoryView() } }
+            if let selected {
+                Tab(selected.title, systemImage: selected.symbol, value: Self.channelSlot) {
+                    ZStack {
+                        ForEach(channels) { channel in
+                            if mountedTabs.contains(channel.id) || selected.id == channel.id {
+                                nativePage(channel.id) {
+                                    switch channel.id {
+                                    case Self.musicTabId: MusicHomeView(isRootTab: true)
+                                    case Self.tvboxTabId: TVBoxHubView()
+                                    default: NovelHomeView(embedded: false)
+                                    }
+                                }
+                                .opacity(selected.id == channel.id ? 1 : 0)
+                                .allowsHitTesting(selected.id == channel.id)
+                                .accessibilityHidden(selected.id != channel.id)
+                            }
+                        }
+                    }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        if channels.count > 1 && paths[selected.id].isEmpty && atRoot[selected.id] {
+                            Picker("频道", selection: Binding(
+                                get: { selected.id },
+                                set: { tab = $0 }
+                            )) {
+                                ForEach(channels) { Text($0.title).tag($0.id) }
+                            }
+                            .pickerStyle(.segmented)
+                            .padding(.horizontal)
+                            .padding(.vertical, 6)
+                            .background(.regularMaterial)
+                        }
+                    }
+                }
+            }
+            Tab("我的", systemImage: "person.crop.circle.fill", value: Self.profileTabId) {
+                nativePage(Self.profileTabId) { ProfileView() }
+            }
+            Tab(value: Self.searchTabId, role: .search) {
+                nativePage(Self.searchTabId) { SearchView() }
+            }
+        }
+    }
+
+    private func nativePage<V: View>(_ id: Int, @ViewBuilder content: () -> V) -> some View {
+        let visible = RootTabNavVisibility.shouldShowNav(pathIsEmpty: paths[id].isEmpty, atRoot: atRoot[id])
+        return Stack(
+            path: $paths[id], isActive: tab == id, reserveBottomBar: false,
+            scrollTopTick: scrollTopTick[id],
+            onAtRootChange: { if atRoot[id] != $0 { atRoot[id] = $0 } }, content: content
+        )
+        .environment(\.rootTabActive, tab == id)
+        .toolbar(tab == id ? (visible ? .visible : .hidden) : .automatic, for: .tabBar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if tab == id && !musicPlayer.showFullPlayer {
+                if novelAudio.shouldShowGlobalMiniBar {
+                    NovelAudioMiniPlayerBar().frame(maxWidth: 440).padding(.horizontal, 16)
+                } else if musicPlayer.shouldShowGlobalMiniBar {
+                    MusicMiniPlayerBar(playerNS: musicPlayerNS).frame(maxWidth: 440).padding(.horizontal, 16)
+                }
+            }
+        }
+    }
+
+    private func legacyTabs(metrics: LayoutMetrics) -> some View {
+        ZStack {
+            let railInset: CGFloat = metrics.useRail ? metrics.railWidth : 0
+            tabSlot(0, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { HomeView() }
+            if gate.showTVBoxTab {
+                tabSlot(Self.tvboxTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { TVBoxHubView() }
+            }
+            tabSlot(2, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { CategoryView() }
+            if gate.showMusicTab {
+                tabSlot(Self.musicTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { MusicHomeView(isRootTab: true) }
+            }
+            if gate.showNovelTab {
+                tabSlot(Self.novelTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { NovelHomeView(embedded: false) }
+            }
+            tabSlot(Self.profileTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { ProfileView() }
+            tabSlot(Self.searchTabId, reserveBottomBar: !metrics.useRail, leadingRail: railInset) { SearchView() }
         }
     }
 
@@ -342,7 +447,6 @@ private struct Stack<V: View>: View {
             content
                 .environment(\.railLeadingInset, leadingRail)
                 .padding(.leading, leadingRail)
-                .toolbar(.hidden, for: .tabBar)
                 .toolbarColorScheme(colorScheme, for: .navigationBar)
                 .safeAreaInset(edge: .bottom, spacing: 0) { Color.clear.frame(height: reserveBottomBar ? GlassTabBar.clearance : 0) }
                 .background(
